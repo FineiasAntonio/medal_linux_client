@@ -11,10 +11,11 @@ say() { printf '\n==> %s\n' "$*"; }
 say "System packages"
 if command -v apt-get >/dev/null; then
   sudo apt-get update
-  sudo apt-get install -y curl p7zip-full python3 python3-gi gir1.2-gst-plugins-base-1.0 \
+  sudo apt-get install -y curl python3 python3-gi gir1.2-gst-plugins-base-1.0 \
     gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
     libglib2.0-bin pulseaudio-utils build-essential ffmpeg pipewire-bin xdg-utils
+  sudo apt-get install -y 7zip || sudo apt-get install -y p7zip-full
 elif command -v dnf >/dev/null; then
   FFMPEG_PKG=ffmpeg-free
   command -v ffmpeg >/dev/null && FFMPEG_PKG=

@@ -25,7 +25,8 @@ if ! echo "$SHA256  $NUPKG" | sha256sum -c --status 2>/dev/null; then
 fi
 
 rm -rf pkg app
-7z x -y -bso0 -bsp0 -opkg "$NUPKG" 'lib/app/resources/*'  # nupkg uses a compression unzip can't read
+SEVENZ="$(command -v 7zz || command -v 7z)"
+"$SEVENZ" x -y -bso0 -bsp0 -opkg "$NUPKG" 'lib/app/resources/*'  # nupkg uses zstd-in-zip, needs modern 7zz/7z
 npx -y @electron/asar extract pkg/lib/app/resources/app.asar app
 cp -r pkg/lib/app/resources/app.asar.unpacked/. app/
 rm -rf pkg app/lib/sqlite3.exe app/lib/binding/*win32* app/node_modules/velopack/lib/native
