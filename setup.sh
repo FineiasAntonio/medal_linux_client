@@ -25,8 +25,37 @@ if ! echo "$SHA256  $NUPKG" | sha256sum -c --status 2>/dev/null; then
 fi
 
 rm -rf pkg app
-SEVENZ="$(command -v 7zz || command -v 7z)"
-"$SEVENZ" x -y -bso0 -bsp0 -opkg "$NUPKG" 'lib/app/resources/*'  # nupkg uses zstd-in-zip, needs modern 7zz/7z
+SEVENZ="$(command -v 7zz || command -v 7z || true)"
+if [ -z "$SEVENZ" ] || ! "$SEVENZ" x -y -bso0 -bsp0 -opkg "$NUPKG" 'lib/app/resources/*'; then
+  rm -rf pkg
+  if command -v bsdtar >/dev/null 2>&1; then
+    mkdir -p pkg && bsdtar -xf "$NUPKG" -C pkg 'lib/app/resources/*'
+  else
+    python3 - "$NUPKG" <<'PY'
+import os, struct, subprocess, sys, zipfile, zlib
+with zipfile.ZipFile(sys.argv[1]) as zf, open(sys.argv[1], 'rb') as fp:
+    for info in zf.infolist():
+        if not info.filename.startswith('lib/app/resources/') or info.is_dir():
+            continue
+        fp.seek(info.header_offset)
+        hdr = fp.read(30)
+        _, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack('<4s5H3I2H', hdr)
+        fp.seek(info.header_offset + 30 + fn_len + ex_len)
+        raw = fp.read(info.compress_size)
+        if info.compress_type == 0:
+            data = raw
+        elif info.compress_type == 8:
+            data = zlib.decompress(raw, -15)
+        elif info.compress_type == 93:
+            data = subprocess.run(['zstd', '-d', '-q'], input=raw, stdout=subprocess.PIPE, check=True).stdout
+        else:
+            raise RuntimeError(f'Unsupported zip method {info.compress_type} for {info.filename}')
+        out = os.path.join('pkg', info.filename)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        open(out, 'wb').write(data)
+PY
+  fi
+fi
 npx -y @electron/asar extract pkg/lib/app/resources/app.asar app
 cp -r pkg/lib/app/resources/app.asar.unpacked/. app/
 rm -rf pkg app/lib/sqlite3.exe app/lib/binding/*win32* app/node_modules/velopack/lib/native

@@ -25,7 +25,7 @@ jobs:
           node-version: '24'
 
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y 7zip xz-utils
+        run: sudo apt-get update && sudo apt-get install -y zstd xz-utils
 
       - name: Download & patch Medal
         env:
