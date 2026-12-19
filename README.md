@@ -1,6 +1,6 @@
 <div align="center">
 
-# Medal for Linux
+# A unofficial Medal port for Linux
 
 **Run [Medal](https://medal.tv) natively on Linux — no Wine, no Windows VM.**
 
@@ -8,8 +8,6 @@
 [![Capture: PipeWire](https://img.shields.io/badge/capture-PipeWire%20%2B%20GStreamer-2496ED)](#features)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Build Release](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=github-actions&logoColor=white)](.github/workflows/release.yml)
-
-Native Electron wrapper + PipeWire ScreenCast replay buffer + KDE/Portal global hotkeys + automatic game detection.
 
 </div>
 
