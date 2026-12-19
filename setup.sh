@@ -61,7 +61,7 @@ cp -r pkg/lib/app/resources/app.asar.unpacked/. app/
 rm -rf pkg app/lib/sqlite3.exe app/lib/binding/*win32* app/node_modules/velopack/lib/native
 
 # `electron --version` forces the lazy binary download that medal-linux.sh relies on
-(cd build && npm ci && npx electron --version && npx electron-rebuild -f -w better-sqlite3 -v 43.2.0)
+(cd build && npm ci && npx electron --no-sandbox --version && npx electron-rebuild -f -w better-sqlite3 -v 43.2.0)
 mkdir -p app/lib/binding/node-v148-linux-x64
 cp build/node_modules/better-sqlite3/build/Release/better_sqlite3.node app/lib/binding/node-v148-linux-x64/
 
