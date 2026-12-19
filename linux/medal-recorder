@@ -1,0 +1,6 @@
+#!/bin/sh
+# linux-port: Medal spawns this in place of MedalEncoder.exe; run the JS shim as its own windowless Electron app.
+# Medal never drains our stdout pipe, so log to a file instead of letting the pipe fill up and block us.
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/medal-recorder.log"
+mkdir -p "$(dirname "$LOG")"
+exec "${MEDAL_ELECTRON:-electron}" "$(dirname "$0")/recorder.js" "$@" >"$LOG" 2>&1
