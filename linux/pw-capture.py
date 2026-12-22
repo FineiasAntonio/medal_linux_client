@@ -172,13 +172,23 @@ def build_pipeline(pw_fd, node_id, ring, args):
         dev = '@DEFAULT_SOURCE@' if args.mic == 'default_input' else args.mic
         mic_branch = f'pulsesrc device="{dev}" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! volume volume={args.mic_gain:.3f} ! mix. '
 
+    has_cuda_upload = Gst.ElementFactory.find('cudaupload') is not None
+    conv_threads = max(2, min(4, os.cpu_count() or 2))
+    q_bufs = max(15, args.fps // 4)
+
     for venc in video_encoders(args.fps, args.bitrate):
+        venc_name = venc.split()[0]
+        if venc_name in ('nvautogpuh264enc', 'nvh264enc') and has_cuda_upload:
+            vprep = f'queue max-size-buffers={q_bufs} leaky=downstream ! cudaupload'
+            prep_label = 'cudaupload'
+        else:
+            vprep = f'videoconvert n-threads={conv_threads} ! video/x-raw,format=NV12 ! queue max-size-buffers={q_bufs} leaky=downstream'
+            prep_label = f'videoconvert({conv_threads}t)'
         desc = (
             f'splitmuxsink name=mux max-size-time=500000000 max-files=0 muxer-factory=mpegtsmux '
             f'pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time={keepalive} resend-last=true '
-            f'! video/x-raw,max-framerate={args.fps}/1 ! videoconvert ! videorate drop-only=true max-rate={args.fps} '
-            f'! video/x-raw,format=NV12 ! queue max-size-buffers=4 leaky=downstream '
-            f'! {venc} ! h264parse config-interval=-1 ! mux.video '
+            f'! video/x-raw,max-framerate={args.fps}/1 '
+            f'! {vprep} ! {venc} ! h264parse config-interval=-1 ! mux.video '
             f'audiomixer name=mix latency=50000000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 '
             f'! {aenc} ! aacparse ! mux.audio_0 '
             f'pulsesrc device="@DEFAULT_MONITOR@" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
@@ -191,10 +201,10 @@ def build_pipeline(pw_fd, node_id, ring, args):
         if pipe.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE:
             state_ret, _, _ = pipe.get_state(3 * Gst.SECOND)
             if state_ret != Gst.StateChangeReturn.FAILURE:
-                log(f'capturing PipeWire node {node_id} at {args.fps}fps ({venc.split()[0]})')
+                log(f'capturing PipeWire node {node_id} at {args.fps}fps ({venc_name} + {prep_label})')
                 return pipe, mux
         pipe.set_state(Gst.State.NULL)
-        log(f'encoder {venc.split()[0]} failed, trying next')
+        log(f'encoder {venc_name} failed, trying next')
     raise RuntimeError('all H.264 encoders failed')
 
 def main():
