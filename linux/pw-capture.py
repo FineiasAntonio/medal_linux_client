@@ -165,7 +165,6 @@ class SegmentRing:
             return selected
 
 def build_pipeline(pw_fd, node_id, ring, args):
-    keepalive = max(1, round(1000 / args.fps))
     aenc = audio_encoder()
     mic_branch = ''
     if args.mic:
@@ -186,7 +185,7 @@ def build_pipeline(pw_fd, node_id, ring, args):
             prep_label = f'videoconvert({conv_threads}t)'
         desc = (
             f'splitmuxsink name=mux max-size-time=500000000 max-files=0 muxer-factory=mpegtsmux '
-            f'pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time={keepalive} resend-last=true '
+            f'pipewiresrc fd={pw_fd} path={node_id} do-timestamp=false keepalive-time=0 resend-last=true '
             f'! video/x-raw,max-framerate={args.fps}/1 '
             f'! {vprep} ! {venc} ! h264parse config-interval=-1 ! mux.video '
             f'audiomixer name=mix latency=50000000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 '
