@@ -122,26 +122,50 @@ def audio_encoder():
 class SegmentRing:
     # Tracks closed MPEG-TS segments monotonically by wall-clock time (splitmuxsink's own max-files
     # wraps indices modulo max-files, which scrambles lexical order once the buffer fills).
-    def __init__(self, shm_dir, keep_seconds):
+    def __init__(self, shm_dir, keep_seconds, slow_threshold=0.85, on_degraded=None):
         self.shm_dir = shm_dir
         self.keep_seconds = keep_seconds
+        self.slow_threshold = slow_threshold
+        self.on_degraded = on_degraded
         self.cond = threading.Condition()
         self.closed = collections.deque()  # (start_mono, end_mono, path)
         self.active = {'id': -1, 'start': 0.0, 'path': ''}
+        self.gen = 0
+        self.slow_streak = 0
+        self.last_reset = 0.0
+
+    def next_generation(self):
+        with self.cond:
+            self.gen += 1
+            self.active = {'id': -1, 'start': 0.0, 'path': ''}
+            self.slow_streak = 0
+            self.last_reset = time.monotonic()
 
     def on_format_location(self, _mux, fragment_id):
         now = time.monotonic()
+        trigger_dur = None
         with self.cond:
             if self.active['id'] >= 0:
+                seg_dur = now - self.active['start']
                 self.closed.append((self.active['start'], now, self.active['path']))
                 while len(self.closed) > 6 and (now - self.closed[0][1]) > self.keep_seconds:
                     _, _, old_path = self.closed.popleft()
                     try: os.remove(old_path)
                     except OSError: pass
+                if seg_dur > self.slow_threshold:
+                    self.slow_streak += 1
+                else:
+                    self.slow_streak = 0
+                if self.slow_streak >= 8 and self.on_degraded and (now - self.last_reset) > 60.0:
+                    self.slow_streak = 0
+                    self.last_reset = now
+                    trigger_dur = seg_dur
                 self.cond.notify_all()
-            path = os.path.join(self.shm_dir, f'seg_{fragment_id:08d}.ts')
+            path = os.path.join(self.shm_dir, f'g{self.gen:03d}_seg_{fragment_id:08d}.ts')
             self.active = {'id': fragment_id, 'start': now, 'path': path}
-            return path
+        if trigger_dur is not None:
+            self.on_degraded(trigger_dur)
+        return path
 
     def flush_and_select(self, mux, seconds):
         with self.cond:
@@ -225,9 +249,29 @@ def main():
 
     bus, session, pw_fd, node_id = None, None, -1, 0
     pipe, mux = None, None
-    ring = SegmentRing(shm_dir, keep_seconds=max(args.replay, int(args.default_length)) + 15)
+    state = {'stop': False, 'restart': False}
     save_lock = threading.Lock()
     loop = GLib.MainLoop()
+
+    def request_stop():
+        state['stop'] = True
+        GLib.idle_add(loop.quit)
+
+    def on_degraded(seg_dur):
+        if save_lock.locked() or state['stop'] or state['restart']:
+            return
+        log(f'stream pacing degraded ({seg_dur:.2f}s/seg), restarting PipeWire session')
+        state['restart'] = True
+        GLib.idle_add(loop.quit)
+
+    gop = max(15, args.fps // 2)
+    expected_seg = max(0.5, gop / args.fps)
+    ring = SegmentRing(
+        shm_dir,
+        keep_seconds=max(args.replay, int(args.default_length)) + 15,
+        slow_threshold=expected_seg * 1.7,
+        on_degraded=on_degraded,
+    )
 
     def save_clip(seconds):
         with save_lock:
@@ -270,39 +314,51 @@ def main():
             if parts and parts[0] == 'SAVE':
                 sec = float(parts[1]) if len(parts) > 1 else args.default_length
                 threading.Thread(target=save_clip, args=(sec,), daemon=True).start()
-        GLib.idle_add(loop.quit)
+        request_stop()
+
+    signal.signal(signal.SIGUSR1, lambda *_: threading.Thread(target=save_clip, args=(args.default_length,), daemon=True).start())
+    signal.signal(signal.SIGINT, lambda *_: request_stop())
+    signal.signal(signal.SIGTERM, lambda *_: request_stop())
+    threading.Thread(target=stdin_reader, daemon=True).start()
 
     try:
-        bus, session, pw_fd, node_id = open_screencast(args.no_cursor)
-        pipe, mux = build_pipeline(pw_fd, node_id, ring, args)
-        gst_bus = pipe.get_bus()
-        gst_bus.add_signal_watch()
-        def on_gst_msg(_bus, msg):
-            if msg.type == Gst.MessageType.ERROR:
-                err, dbg = msg.parse_error()
-                log('pipeline error:', err.message, dbg or '')
-                loop.quit()
-            elif msg.type == Gst.MessageType.EOS:
-                loop.quit()
-        gst_bus.connect('message', on_gst_msg)
-
-        signal.signal(signal.SIGUSR1, lambda *_: threading.Thread(target=save_clip, args=(args.default_length,), daemon=True).start())
-        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(loop.quit))
-        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(loop.quit))
-        threading.Thread(target=stdin_reader, daemon=True).start()
-        loop.run()
-    finally:
-        if pipe:
-            pipe.set_state(Gst.State.NULL)
-        if pw_fd >= 0:
-            try: os.close(pw_fd)
-            except OSError: pass
-        if bus and session:
+        while not state['stop']:
+            state['restart'] = False
+            bus, session, pw_fd, node_id = None, None, -1, 0
+            pipe, mux = None, None
             try:
-                bus.call_sync(PORTAL[0], session, 'org.freedesktop.portal.Session', 'Close',
-                              None, None, Gio.DBusCallFlags.NONE, -1, None)
-            except Exception:
-                pass
+                bus, session, pw_fd, node_id = open_screencast(args.no_cursor)
+                pipe, mux = build_pipeline(pw_fd, node_id, ring, args)
+                gst_bus = pipe.get_bus()
+                gst_bus.add_signal_watch()
+                def on_gst_msg(_bus, msg):
+                    if msg.type == Gst.MessageType.ERROR:
+                        err, dbg = msg.parse_error()
+                        log('pipeline error:', err.message, dbg or '')
+                        request_stop()
+                    elif msg.type == Gst.MessageType.EOS:
+                        request_stop()
+                gst_bus.connect('message', on_gst_msg)
+                loop.run()
+            finally:
+                with save_lock:
+                    cur_pipe, pipe, mux = pipe, None, None
+                if cur_pipe:
+                    cur_pipe.set_state(Gst.State.NULL)
+                if pw_fd >= 0:
+                    try: os.close(pw_fd)
+                    except OSError: pass
+                if bus and session:
+                    try:
+                        bus.call_sync(PORTAL[0], session, 'org.freedesktop.portal.Session', 'Close',
+                                      None, None, Gio.DBusCallFlags.NONE, -1, None)
+                    except Exception:
+                        pass
+            if not state['restart'] or state['stop']:
+                break
+            ring.next_generation()
+            time.sleep(0.5)
+    finally:
         shutil.rmtree(shm_dir, ignore_errors=True)
 
 if __name__ == '__main__':

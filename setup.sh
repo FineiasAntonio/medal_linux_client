@@ -80,9 +80,15 @@ patch('app/main.min.js', [
     # spawn our recorder shim directly from ../linux/medal-recorder
     ('async run(){if(process.platform==="win32")return rr("lowDiskSpace",void 0),super.run()}',
      'async run(){if(process.platform==="linux")return this.customExecutablePath??=require("path").join(__dirname,"..","linux","medal-recorder"),super.run();if(process.platform==="win32")return rr("lowDiskSpace",void 0),super.run()}'),
-    # thumbnails: win32-only and needs the encoder folder; on linux ffmpeg comes from PATH, no folder needed
+    # thumbnails, film reel, thumbnail resize, trimming: win32-only and need the encoder folder; on linux ffmpeg comes from PATH
     ('generating thumbnail for "${e}"`)),process.platform==="win32"){if(!r)return',
      'generating thumbnail for "${e}"`)),process.platform==="win32"||process.platform==="linux"){if(!r&&process.platform!=="linux")return'),
+    ('generating film reel for "${e}"`)),process.platform==="win32"){if(!n)return',
+     'generating film reel for "${e}"`)),process.platform==="win32"||process.platform==="linux"){if(!n&&process.platform!=="linux")return'),
+    ('async function mj(e,t,r=W.recorder?.namespacePath){if(process.platform==="win32"){if(!r)return',
+     'async function mj(e,t,r=W.recorder?.namespacePath){if(process.platform==="win32"||process.platform==="linux"){if(!r&&process.platform!=="linux")return'),
+    ('audio streams: ${JSON.stringify(i)}`)),process.platform==="win32"){const a=await Sa(o),',
+     'audio streams: ${JSON.stringify(i)}`)),process.platform==="win32"||process.platform==="linux"){const a=await Sa(o),'),
     # main window min size 1100x800 can exceed small screens (1366x768)
     ('minWidth:1100,minHeight:800,',
      'minWidth:Math.min(1100,ne.screen.getPrimaryDisplay().workArea.width),minHeight:Math.min(800,ne.screen.getPrimaryDisplay().workArea.height),'),
