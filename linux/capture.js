@@ -39,9 +39,14 @@ function createCaptureManager({ clipDir, defaultReplaySec, screenCaptureId, sett
       '--fps', String(fps),
       '--bitrate', String(bitrateKbps)
     ]
+    if (settings.MultipleAudioTracks === true) {
+      args.push('--split-audio')
+      const g = getGame()
+      if (g?.processName) args.push('--game-match', g.processName)
+      if (g?.rawName && g.rawName !== g.processName) args.push('--game-match', g.rawName)
+    }
     if (settings.MicEnabled !== false) {
       args.push('--mic', audio.activeMicSource(), '--mic-gain', audio.micGain().toFixed(3))
-      if (settings.MultipleAudioTracks === true) args.push('--split-audio')
     }
     if (settings.ShowCursor === false) args.push('--no-cursor')
     return ['python3', ...args]
@@ -143,7 +148,13 @@ function createCaptureManager({ clipDir, defaultReplaySec, screenCaptureId, sett
     }))
   }
 
-  return { isActive: () => !!capture, start, stop, saveClip, watchClips, playClipSound, activeDisplays }
+  function setGame(g) {
+    if (!capture?.stdin?.writable) return
+    const terms = [g?.processName, g?.rawName].filter(Boolean).join('|')
+    capture.stdin.write(`GAME ${terms}\n`)
+  }
+
+  return { isActive: () => !!capture, start, stop, saveClip, setGame, watchClips, playClipSound, activeDisplays }
 }
 
 module.exports = { createCaptureManager }

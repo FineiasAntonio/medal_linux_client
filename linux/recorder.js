@@ -117,6 +117,7 @@ async function pollGame() {
       game = null
       log('game ended:', JSON.stringify(g))
       if (!alwaysRecord && medalSettings.ScreenCaptureEnabled !== true) capture.stop()
+      else capture.setGame(null)
       await request('captureStopped', { categoryId: g.categoryId, categoryName: g.categoryName })
       await request('gameEnded', { categoryId: g.categoryId, categoryName: g.categoryName })
       await sendGameState()
@@ -133,6 +134,7 @@ async function pollGame() {
       log('game started:', JSON.stringify(game))
       await request('gameStarted', { categoryId: game.categoryId, categoryName: game.categoryName })
       await capture.start()
+      capture.setGame(game)
       await request('captureStarted', { categoryId: game.categoryId, categoryName: game.categoryName })
       await sendGameState()
     }
