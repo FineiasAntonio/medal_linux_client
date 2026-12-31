@@ -190,10 +190,33 @@ class SegmentRing:
 
 def build_pipeline(pw_fd, node_id, ring, args):
     aenc = audio_encoder()
-    mic_branch = ''
-    if args.mic:
+    split_audio = bool(args.split_audio and args.mic)
+    if split_audio:
         dev = '@DEFAULT_SOURCE@' if args.mic == 'default_input' else args.mic
-        mic_branch = f'pulsesrc device="{dev}" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! volume volume={args.mic_gain:.3f} ! mix. '
+        audio_desc = (
+            f'audiomixer name=mix latency=50000000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 '
+            f'! {aenc} ! aacparse ! mux.audio_0 '
+            f'pulsesrc device="@DEFAULT_MONITOR@" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
+            f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! tee name=sys_tee '
+            f'sys_tee. ! queue max-size-time=500000000 leaky=downstream ! mix. '
+            f'sys_tee. ! queue max-size-time=500000000 leaky=downstream ! {aenc} ! aacparse ! mux.audio_1 '
+            f'pulsesrc device="{dev}" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
+            f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! volume volume={args.mic_gain:.3f} ! tee name=mic_tee '
+            f'mic_tee. ! queue max-size-time=500000000 leaky=downstream ! mix. '
+            f'mic_tee. ! queue max-size-time=500000000 leaky=downstream ! {aenc} ! aacparse ! mux.audio_2 '
+        )
+    else:
+        mic_branch = ''
+        if args.mic:
+            dev = '@DEFAULT_SOURCE@' if args.mic == 'default_input' else args.mic
+            mic_branch = f'pulsesrc device="{dev}" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! volume volume={args.mic_gain:.3f} ! mix. '
+        audio_desc = (
+            f'audiomixer name=mix latency=50000000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 '
+            f'! {aenc} ! aacparse ! mux.audio_0 '
+            f'pulsesrc device="@DEFAULT_MONITOR@" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
+            f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! mix. '
+            f'{mic_branch}'
+        )
 
     has_cuda_upload = Gst.ElementFactory.find('cudaupload') is not None
     conv_threads = max(2, min(4, os.cpu_count() or 2))
@@ -212,11 +235,7 @@ def build_pipeline(pw_fd, node_id, ring, args):
             f'pipewiresrc fd={pw_fd} path={node_id} do-timestamp=false keepalive-time=0 resend-last=true '
             f'! video/x-raw,max-framerate={args.fps}/1 '
             f'! {vprep} ! {venc} ! h264parse config-interval=-1 ! mux.video '
-            f'audiomixer name=mix latency=50000000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 '
-            f'! {aenc} ! aacparse ! mux.audio_0 '
-            f'pulsesrc device="@DEFAULT_MONITOR@" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
-            f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! mix. '
-            f'{mic_branch}'
+            f'{audio_desc}'
         )
         pipe = Gst.parse_launch(desc)
         mux = pipe.get_by_name('mux')
@@ -224,7 +243,7 @@ def build_pipeline(pw_fd, node_id, ring, args):
         if pipe.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE:
             state_ret, _, _ = pipe.get_state(3 * Gst.SECOND)
             if state_ret != Gst.StateChangeReturn.FAILURE:
-                log(f'capturing PipeWire node {node_id} at {args.fps}fps ({venc_name} + {prep_label})')
+                log(f'capturing PipeWire node {node_id} at {args.fps}fps ({venc_name} + {prep_label}, split_audio={split_audio})')
                 return pipe, mux
         pipe.set_state(Gst.State.NULL)
         log(f'encoder {venc_name} failed, trying next')
@@ -239,6 +258,7 @@ def main():
     ap.add_argument('--bitrate', type=int, default=15000)
     ap.add_argument('--mic', default='')
     ap.add_argument('--mic-gain', type=float, default=1.0)
+    ap.add_argument('--split-audio', action='store_true')
     ap.add_argument('--no-cursor', action='store_true')
     args = ap.parse_args()
 
@@ -297,7 +317,15 @@ def main():
                 dst_mp4 = os.path.join(args.out, f'Medal_{stamp}.mp4')
                 cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
                        '-sseof', f'-{seconds}', '-i', snap,
-                       '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart', tmp_mp4]
+                       '-map', '0:v:0', '-map', '0:a',
+                       '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart']
+                if args.split_audio and args.mic:
+                    cmd += [
+                        '-disposition:a:0', 'default', '-metadata:s:a:0', 'title=All Audio', '-metadata:s:a:0', 'handler_name=All Audio',
+                        '-disposition:a:1', '0', '-metadata:s:a:1', 'title=System Audio', '-metadata:s:a:1', 'handler_name=System Audio',
+                        '-disposition:a:2', '0', '-metadata:s:a:2', 'title=Microphone', '-metadata:s:a:2', 'handler_name=Microphone',
+                    ]
+                cmd.append(tmp_mp4)
                 if subprocess.run(cmd).returncode == 0 and os.path.exists(tmp_mp4):
                     os.replace(tmp_mp4, dst_mp4)
                     log('saved clip:', dst_mp4)

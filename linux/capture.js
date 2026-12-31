@@ -41,6 +41,7 @@ function createCaptureManager({ clipDir, defaultReplaySec, screenCaptureId, sett
     ]
     if (settings.MicEnabled !== false) {
       args.push('--mic', audio.activeMicSource(), '--mic-gain', audio.micGain().toFixed(3))
+      if (settings.MultipleAudioTracks === true) args.push('--split-audio')
     }
     if (settings.ShowCursor === false) args.push('--no-cursor')
     return ['python3', ...args]
