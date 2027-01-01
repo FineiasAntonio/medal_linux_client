@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Native PipeWire ScreenCast + PipeWire audio replay recorder (monotonic ring buffer in /dev/shm).
-import argparse, collections, datetime, os, shutil, signal, subprocess, sys, threading, time, uuid
+import argparse, collections, datetime, json, os, re, shutil, signal, subprocess, sys, threading, time, uuid
 import gi
 gi.require_version('Gio', '2.0')
 gi.require_version('Gst', '1.0')
@@ -188,10 +188,207 @@ class SegmentRing:
                 selected.append(self.active['path'])
             return selected
 
-def build_pipeline(pw_fd, node_id, ring, args):
+DISCORD_TOKENS = ('discord', 'vesktop', 'webcord', 'armcord', 'legcord', 'equibop', 'dorion')
+BUS_SINKS = (
+    ('game', 'medal_cap_game', 'Medal Game Capture'),
+    ('discord', 'medal_cap_discord', 'Medal Discord Capture'),
+    ('other', 'medal_cap_other', 'Medal System Capture'),
+)
+
+def _norm_tokens(items):
+    tokens = set()
+    for item in items:
+        for t in re.split(r'[^a-z0-9]+', (item or '').lower()):
+            if len(t) >= 3:
+                tokens.add(t)
+    return tokens
+
+class AudioRouter:
+    # Creates isolated null-sink capture buses and mirrors each PipeWire playback stream
+    # into game / discord / other via pw-link without moving user audio or adding latency.
+    def __init__(self, game_terms=()):
+        self.mod_ids = []
+        self.game_tokens = _norm_tokens(game_terms)
+        self.lock = threading.Lock()
+        self.stop_evt = threading.Event()
+        self.thread = None
+        self.links = {}  # node_id -> (bucket, [(src_port_id, dst_port_id)])
+
+    def start(self):
+        if not (shutil.which('pactl') and shutil.which('pw-dump') and shutil.which('pw-link')):
+            log('per-app audio routing unavailable (missing pactl/pw-dump/pw-link), falling back')
+            return False
+        try:
+            for _bucket, sink_name, desc in BUS_SINKS:
+                res = subprocess.run(
+                    ['pactl', 'load-module', 'module-null-sink',
+                     f'sink_name={sink_name}',
+                     f'sink_properties=device.description="{desc}"'],
+                    capture_output=True, text=True, check=True,
+                )
+                mod_id = res.stdout.strip()
+                if mod_id:
+                    self.mod_ids.append(mod_id)
+            time.sleep(0.15)
+            self.sync_once()
+        except Exception as e:
+            log('per-app audio routing setup failed:', e)
+            self.stop()
+            return False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        return True
+
+    def set_game_terms(self, terms):
+        with self.lock:
+            self.game_tokens = _norm_tokens(terms)
+        log('audio router game match updated:', sorted(self.game_tokens) or ['<none>'])
+        if self.thread:
+            threading.Thread(target=self.sync_once, daemon=True).start()
+
+    def _classify(self, props):
+        hay = ' '.join(filter(None, (
+            props.get('application.name'),
+            props.get('application.process.binary'),
+            props.get('node.name'),
+        ))).lower()
+        if any(tok in hay for tok in DISCORD_TOKENS):
+            return 'discord'
+        with self.lock:
+            gtoks = self.game_tokens
+        if gtoks:
+            hay_norm = re.sub(r'[^a-z0-9]+', ' ', hay)
+            if any(tok in hay_norm for tok in gtoks):
+                return 'game'
+        return 'other'
+
+    def sync_once(self):
+        try:
+            raw = subprocess.check_output(['pw-dump'], text=True, stderr=subprocess.DEVNULL)
+            objs = json.loads(raw)
+        except Exception:
+            return
+
+        bus_ports = {}  # bucket -> {'FL': id, 'FR': id}
+        stream_nodes = {}  # node_id -> props
+        node_out_ports = collections.defaultdict(list)  # node_id -> [(port_id, channel)]
+        sink_names = {name: bucket for bucket, name, _ in BUS_SINKS}
+
+        for o in objs:
+            otype = o.get('type')
+            props = o.get('info', {}).get('props', {})
+            if otype == 'PipeWire:Interface:Node':
+                if props.get('media.class') == 'Stream/Output/Audio':
+                    nname = props.get('node.name') or ''
+                    if not nname.startswith('medal_'):
+                        stream_nodes[o['id']] = props
+            elif otype == 'PipeWire:Interface:Port':
+                if props.get('port.direction') == 'in':
+                    alias = props.get('port.alias') or ''
+                    opath = props.get('object.path') or ''
+                    for sname, bucket in sink_names.items():
+                        if sname in alias or sname in opath:
+                            ch = props.get('audio.channel')
+                            if ch:
+                                bus_ports.setdefault(bucket, {})[ch] = o['id']
+                elif props.get('port.direction') == 'out':
+                    nid = props.get('node.id')
+                    if nid is not None:
+                        node_out_ports[nid].append((o['id'], props.get('audio.channel') or ''))
+
+        if len(bus_ports) < len(BUS_SINKS):
+            return
+
+        active_ids = set(stream_nodes.keys())
+        for nid in list(self.links.keys()):
+            if nid not in active_ids:
+                del self.links[nid]
+
+        for nid, props in stream_nodes.items():
+            bucket = self._classify(props)
+            out_ports = node_out_ports.get(nid, [])
+            if not out_ports:
+                continue
+            dst_map = bus_ports.get(bucket, {})
+            desired = []
+            for pid, ch in out_ports:
+                if ch == 'MONO':
+                    for target_ch in ('FL', 'FR'):
+                        if target_ch in dst_map:
+                            desired.append((pid, dst_map[target_ch]))
+                elif ch in dst_map:
+                    desired.append((pid, dst_map[ch]))
+                elif len(out_ports) == 1:
+                    for target_ch in ('FL', 'FR'):
+                        if target_ch in dst_map:
+                            desired.append((pid, dst_map[target_ch]))
+            prev_bucket, prev_pairs = self.links.get(nid, (None, []))
+            if prev_bucket == bucket and set(prev_pairs) == set(desired):
+                continue
+            for sp, dp in set(prev_pairs) - set(desired):
+                subprocess.run(['pw-link', '-d', str(sp), str(dp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            kept = []
+            for sp, dp in desired:
+                if (sp, dp) in prev_pairs:
+                    kept.append((sp, dp))
+                else:
+                    r = subprocess.run(['pw-link', str(sp), str(dp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if r.returncode == 0:
+                        kept.append((sp, dp))
+            if kept:
+                self.links[nid] = (bucket, kept)
+                if prev_bucket != bucket:
+                    label = props.get('application.name') or props.get('node.name') or nid
+                    log(f'audio route: {label} -> {bucket}')
+
+    def _run(self):
+        while not self.stop_evt.wait(1.0):
+            self.sync_once()
+
+    def stop(self):
+        self.stop_evt.set()
+        if self.thread:
+            self.thread.join(timeout=1.5)
+            self.thread = None
+        for mod_id in reversed(self.mod_ids):
+            subprocess.run(['pactl', 'unload-module', mod_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.mod_ids.clear()
+        self.links.clear()
+
+def build_pipeline(pw_fd, node_id, ring, args, per_app=False):
     aenc = audio_encoder()
-    split_audio = bool(args.split_audio and args.mic)
-    if split_audio:
+    split_audio = bool(args.split_audio)
+    if split_audio and per_app:
+        # Track layout: 0=All Audio (mix), 1=Game Audio, 2=Discord, 3=System Audio, [4=Microphone]
+        titles = ['All Audio', 'Game Audio', 'Discord', 'System Audio']
+        parts = [
+            f'audiomixer name=mix latency=50000000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 '
+            f'! {aenc} ! aacparse ! mux.audio_0 ',
+            f'pulsesrc device="medal_cap_game.monitor" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
+            f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! tee name=game_tee '
+            f'game_tee. ! queue max-size-time=500000000 leaky=downstream ! mix. '
+            f'game_tee. ! queue max-size-time=500000000 leaky=downstream ! {aenc} ! aacparse ! mux.audio_1 ',
+            f'pulsesrc device="medal_cap_discord.monitor" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
+            f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! tee name=disc_tee '
+            f'disc_tee. ! queue max-size-time=500000000 leaky=downstream ! mix. '
+            f'disc_tee. ! queue max-size-time=500000000 leaky=downstream ! {aenc} ! aacparse ! mux.audio_2 ',
+            f'pulsesrc device="medal_cap_other.monitor" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
+            f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! tee name=sys_tee '
+            f'sys_tee. ! queue max-size-time=500000000 leaky=downstream ! mix. '
+            f'sys_tee. ! queue max-size-time=500000000 leaky=downstream ! {aenc} ! aacparse ! mux.audio_3 ',
+        ]
+        if args.mic:
+            dev = '@DEFAULT_SOURCE@' if args.mic == 'default_input' else args.mic
+            titles.append('Microphone')
+            parts.append(
+                f'pulsesrc device="{dev}" do-timestamp=true ! queue max-size-time=500000000 leaky=downstream '
+                f'! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! volume volume={args.mic_gain:.3f} ! tee name=mic_tee '
+                f'mic_tee. ! queue max-size-time=500000000 leaky=downstream ! mix. '
+                f'mic_tee. ! queue max-size-time=500000000 leaky=downstream ! {aenc} ! aacparse ! mux.audio_4 '
+            )
+        audio_desc = ''.join(parts)
+    elif split_audio and args.mic:
+        titles = ['All Audio', 'System Audio', 'Microphone']
         dev = '@DEFAULT_SOURCE@' if args.mic == 'default_input' else args.mic
         audio_desc = (
             f'audiomixer name=mix latency=50000000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 '
@@ -206,6 +403,7 @@ def build_pipeline(pw_fd, node_id, ring, args):
             f'mic_tee. ! queue max-size-time=500000000 leaky=downstream ! {aenc} ! aacparse ! mux.audio_2 '
         )
     else:
+        titles = []
         mic_branch = ''
         if args.mic:
             dev = '@DEFAULT_SOURCE@' if args.mic == 'default_input' else args.mic
@@ -243,8 +441,8 @@ def build_pipeline(pw_fd, node_id, ring, args):
         if pipe.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE:
             state_ret, _, _ = pipe.get_state(3 * Gst.SECOND)
             if state_ret != Gst.StateChangeReturn.FAILURE:
-                log(f'capturing PipeWire node {node_id} at {args.fps}fps ({venc_name} + {prep_label}, split_audio={split_audio})')
-                return pipe, mux
+                log(f'capturing PipeWire node {node_id} at {args.fps}fps ({venc_name} + {prep_label}, tracks={titles or ["mixed"]})')
+                return pipe, mux, titles
         pipe.set_state(Gst.State.NULL)
         log(f'encoder {venc_name} failed, trying next')
     raise RuntimeError('all H.264 encoders failed')
@@ -259,6 +457,7 @@ def main():
     ap.add_argument('--mic', default='')
     ap.add_argument('--mic-gain', type=float, default=1.0)
     ap.add_argument('--split-audio', action='store_true')
+    ap.add_argument('--game-match', action='append', default=[])
     ap.add_argument('--no-cursor', action='store_true')
     args = ap.parse_args()
 
@@ -269,6 +468,9 @@ def main():
 
     bus, session, pw_fd, node_id = None, None, -1, 0
     pipe, mux = None, None
+    track_titles = []
+    router = AudioRouter(args.game_match) if args.split_audio else None
+    per_app = router.start() if router else False
     state = {'stop': False, 'restart': False}
     save_lock = threading.Lock()
     loop = GLib.MainLoop()
@@ -319,11 +521,11 @@ def main():
                        '-sseof', f'-{seconds}', '-i', snap,
                        '-map', '0:v:0', '-map', '0:a',
                        '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart']
-                if args.split_audio and args.mic:
+                for idx, title in enumerate(track_titles):
                     cmd += [
-                        '-disposition:a:0', 'default', '-metadata:s:a:0', 'title=All Audio', '-metadata:s:a:0', 'handler_name=All Audio',
-                        '-disposition:a:1', '0', '-metadata:s:a:1', 'title=System Audio', '-metadata:s:a:1', 'handler_name=System Audio',
-                        '-disposition:a:2', '0', '-metadata:s:a:2', 'title=Microphone', '-metadata:s:a:2', 'handler_name=Microphone',
+                        f'-disposition:a:{idx}', 'default' if idx == 0 else '0',
+                        f'-metadata:s:a:{idx}', f'title={title}',
+                        f'-metadata:s:a:{idx}', f'handler_name={title}',
                     ]
                 cmd.append(tmp_mp4)
                 if subprocess.run(cmd).returncode == 0 and os.path.exists(tmp_mp4):
@@ -338,10 +540,14 @@ def main():
 
     def stdin_reader():
         for line in sys.stdin:
-            parts = line.strip().split()
+            raw = line.strip()
+            parts = raw.split()
             if parts and parts[0] == 'SAVE':
                 sec = float(parts[1]) if len(parts) > 1 else args.default_length
                 threading.Thread(target=save_clip, args=(sec,), daemon=True).start()
+            elif parts and parts[0] == 'GAME' and router:
+                terms = [t for t in raw[4:].strip().split('|') if t]
+                router.set_game_terms(terms)
         request_stop()
 
     signal.signal(signal.SIGUSR1, lambda *_: threading.Thread(target=save_clip, args=(args.default_length,), daemon=True).start())
@@ -356,7 +562,7 @@ def main():
             pipe, mux = None, None
             try:
                 bus, session, pw_fd, node_id = open_screencast(args.no_cursor)
-                pipe, mux = build_pipeline(pw_fd, node_id, ring, args)
+                pipe, mux, track_titles = build_pipeline(pw_fd, node_id, ring, args, per_app=per_app)
                 gst_bus = pipe.get_bus()
                 gst_bus.add_signal_watch()
                 def on_gst_msg(_bus, msg):
@@ -387,6 +593,8 @@ def main():
             ring.next_generation()
             time.sleep(0.5)
     finally:
+        if router:
+            router.stop()
         shutil.rmtree(shm_dir, ignore_errors=True)
 
 if __name__ == '__main__':
